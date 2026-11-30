@@ -4,6 +4,7 @@
 
 import { createClient } from "npm:@supabase/supabase-js@2.45.0";
 import { aggregateDailyShifts } from "./shift-segments.ts";
+import { type DailyTotal, daysBetween, manualReportCandidates, manualReportDays } from "./manual-reports.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -311,10 +312,12 @@ async function syncAttendance(dFrom: string, dTo: string, isCron: boolean, userI
     let entries: any[] = Array.isArray(r.data)
       ? r.data
       : ((r.data as any)?.data ?? []);
+    let onlyMeckId: string | null = null;
     if (employeeId) {
       const { data: employee, error } = await admin.from("employees")
         .select("meckano_employee_id").eq("id", employeeId).single();
       if (error || !employee?.meckano_employee_id) throw new Error("Employee is not linked to Meckano");
+      onlyMeckId = String(employee.meckano_employee_id);
       entries = entries.filter((entry) => String(entry.userId) === String(employee.meckano_employee_id));
     }
 
@@ -482,8 +485,67 @@ async function syncAttendance(dFrom: string, dTo: string, isCron: boolean, userI
       }
     }
 
+    // Manual reports: Meckano counts hours for them in /time-reports but the
+    // punch feed (/time-entry) leaves them out. Take Meckano's daily total for
+    // days that have hours and no punch. A failure here must not block punches.
+    const punchDays = new Set<string>();
+    for (const [meckEmp, punches] of byEmp) for (const p of punches) punchDays.add(`${meckEmp}|${p.date}`);
+    const punchHours = new Map<string, number>();
+    for (const s of shifts) punchHours.set(s.meckEmp, (punchHours.get(s.meckEmp) ?? 0) + s.hours);
+    const fetchReportTotals = async (from: string, to: string): Promise<Map<string, number>> => {
+      const fromDate = Math.floor(Date.parse(`${from}T00:00:00Z`) / 1000);
+      const toDate = Math.floor(Date.parse(`${to}T00:00:00Z`) / 1000) + 86399;
+      let lastError = "";
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const res = await meckanoFetch("/time-reports", {
+          method: "PUT",
+          body: JSON.stringify({ fromDate, toDate, fetchInactive: true }),
+        });
+        const rows = (res.data as any)?.data;
+        if (res.ok && Array.isArray(rows)) {
+          const totals = new Map<string, number>();
+          for (const row of rows) {
+            const id = String(row?.userId ?? "");
+            if (!id || (onlyMeckId && id !== onlyMeckId)) continue;
+            totals.set(id, Number(row.total) || 0);
+          }
+          return totals;
+        }
+        lastError = `/time-reports returned ${res.status}`;
+        await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+      }
+      throw new Error(lastError);
+    };
+    let manualDays: DailyTotal[] = [];
+    const manualFailedDays: string[] = [];
+    let manualError: string | null = null;
+    try {
+      const dayList = daysBetween(dFrom, dTo);
+      const rangeTotals = await fetchReportTotals(dFrom, dTo);
+      const candidates = manualReportCandidates(rangeTotals, punchHours);
+      if (candidates.size) {
+        const dailyTotals: DailyTotal[] = [];
+        const collect = (date: string, totals: Map<string, number>) => {
+          for (const meckEmp of candidates) dailyTotals.push({ meckEmp, date, hours: totals.get(meckEmp) ?? 0 });
+        };
+        if (dayList.length === 1) {
+          collect(dayList[0], rangeTotals);
+        } else {
+          for (let i = 0; i < dayList.length; i += 4) {
+            await Promise.all(dayList.slice(i, i + 4).map(async (date) => {
+              try { collect(date, await fetchReportTotals(date, date)); }
+              catch { manualFailedDays.push(date); }
+            }));
+          }
+        }
+        manualDays = manualReportDays(dailyTotals, punchDays);
+      }
+    } catch (e) {
+      manualError = e instanceof Error ? e.message : String(e);
+    }
+
     // Map Meckano employees → internal UUIDs (only employees flagged as synced with Meckano)
-    const meckIds = Array.from(byEmp.keys());
+    const meckIds = Array.from(new Set([...byEmp.keys(), ...manualDays.map((d) => d.meckEmp)]));
     const { data: emps } = meckIds.length
       ? await admin
           .from("employees")
@@ -510,7 +572,7 @@ async function syncAttendance(dFrom: string, dTo: string, isCron: boolean, userI
     // deleting first can erase a whole month of hours. Instead we update/insert
     // first, and delete obsolete rows only after the new data is safely stored.
     const matchedEmpIds = Array.from(new Set(
-      shifts.map((s) => empMap.get(s.meckEmp)).filter(Boolean) as string[],
+      [...shifts, ...manualDays].map((s) => empMap.get(s.meckEmp)).filter(Boolean) as string[],
     ));
 
     // Resolve client_id per (employee, date) from the assignment active on that date.
@@ -584,7 +646,25 @@ async function syncAttendance(dFrom: string, dTo: string, isCron: boolean, userI
 
     // One row per employee/day with all actual intervals; gaps are not work.
     const rowKey = (r: any) => `${r.employee_id}|${r.date}`;
-    const rowsToPersist = aggregateDailyShifts(toInsert);
+    const rowsToPersist: any[] = aggregateDailyShifts(toInsert);
+    let manualRows = 0;
+    for (const day of manualDays) {
+      const empId = empMap.get(day.meckEmp);
+      if (!empId) { unmatched++; continue; }
+      manualRows++;
+      rowsToPersist.push({
+        employee_id: empId,
+        client_id: clientForShift(empId, day.date),
+        date: day.date,
+        check_in: null,
+        check_out: null,
+        hours_worked: Number(day.hours.toFixed(2)),
+        source: "meckano",
+        batch_id: batchId,
+        notes: "Meckano manual report (no clock times)",
+        work_segments: null,
+      });
+    }
 
     let existingRows: any[] = [];
     if (matchedEmpIds.length) {
@@ -604,10 +684,9 @@ async function syncAttendance(dFrom: string, dTo: string, isCron: boolean, userI
       const existing = existingByKey.get(rowKey(row));
       if (!existing) continue;
       const sameClient = (existing.client_id ?? null) === (row.client_id ?? null);
-      const sameCheckIn = new Date(existing.check_in).toISOString() === row.check_in;
-      const sameCheckOut = existing.check_out === row.check_out || (
-        existing.check_out && row.check_out && new Date(existing.check_out).toISOString() === row.check_out
-      );
+      const iso = (v: string | null) => (v ? new Date(v).toISOString() : null);
+      const sameCheckIn = iso(existing.check_in) === iso(row.check_in);
+      const sameCheckOut = iso(existing.check_out) === iso(row.check_out);
       const sameHours = Number(existing.hours_worked ?? 0) === Number(row.hours_worked ?? 0);
       const sameNotes = (existing.notes ?? null) === (row.notes ?? null);
       const sameSegments = JSON.stringify(existing.work_segments ?? null) === JSON.stringify(row.work_segments);
@@ -655,10 +734,13 @@ async function syncAttendance(dFrom: string, dTo: string, isCron: boolean, userI
         shifts: shifts.length,
         stored, updated, retained_missing: retainedMissing, unmatched,
         skipped_not_synced: skippedNotSynced,
+        manual_report_days: manualRows,
+        manual_failed_days: manualFailedDays,
+        manual_error: manualError,
         batch_id: batchId,
       },
     });
-    return { ok: true, raw_events: entries.length, shifts: shifts.length, stored, updated, retained_missing: retainedMissing, unmatched, skipped_not_synced: skippedNotSynced };
+    return { ok: true, raw_events: entries.length, shifts: shifts.length, stored, updated, retained_missing: retainedMissing, unmatched, skipped_not_synced: skippedNotSynced, manual_report_days: manualRows, manual_failed_days: manualFailedDays, manual_error: manualError };
   } catch (e) {
     await endLog(logId, { status: "error", error_message: (e instanceof Error ? e.message : (e && typeof e === "object" ? JSON.stringify(e) : String(e))) });
     return { ok: false, error: (e instanceof Error ? e.message : (e && typeof e === "object" ? JSON.stringify(e) : String(e))) };
@@ -770,7 +852,32 @@ Deno.serve(async (req) => {
       method: body.method ?? "GET",
       body: body.payload ? JSON.stringify(body.payload) : undefined,
     });
+    // Optional: narrow a large list response to one Meckano user for diagnostics.
+    const list = Array.isArray(r.data) ? r.data : (r.data as any)?.data;
+    if (body.filter_user_id && Array.isArray(list)) {
+      const rows = list.filter((x: any) => String(x?.userId ?? x?.id) === String(body.filter_user_id));
+      return jres({ ok: r.ok, status: r.status, total: list.length, sample: rows.slice(0, 200) });
+    }
     return jres({ ok: r.ok, status: r.status, sample: typeof r.data === "string" ? r.data.slice(0, 500) : r.data });
+  }
+
+  // Diagnostics: Meckano's own calculated hours per day for one Meckano user.
+  if (action === "probe_daily_totals") {
+    const out: Array<{ date: string; total: number | null }> = [];
+    const days: string[] = [];
+    for (let d = new Date(`${body.from ?? today}T00:00:00Z`); d <= new Date(`${body.to ?? today}T00:00:00Z`); d = new Date(d.getTime() + 86400000)) {
+      days.push(d.toISOString().slice(0, 10));
+    }
+    for (let i = 0; i < days.length; i += 6) {
+      const part = await Promise.all(days.slice(i, i + 6).map(async (date) => {
+        const fromDate = Math.floor(Date.parse(`${date}T00:00:00Z`) / 1000);
+        const r = await meckanoFetch("/time-reports", { method: "PUT", body: JSON.stringify({ fromDate, toDate: fromDate + 86399, fetchInactive: true }) });
+        const row = ((r.data as any)?.data ?? []).find?.((x: any) => String(x.userId) === String(body.filter_user_id));
+        return { date, total: row ? Number(row.total) : null };
+      }));
+      out.push(...part);
+    }
+    return jres({ ok: true, days: out, sum: out.reduce((t, d) => t + (d.total ?? 0), 0) });
   }
 
   if (action === "sync_departments") return jres(await syncDepartments(isCron, userId));

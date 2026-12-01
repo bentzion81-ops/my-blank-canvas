@@ -901,6 +901,26 @@ Deno.serve(async (req) => {
     return jres({ ok: true, days: out, sum: out.reduce((t, d) => t + (d.total ?? 0), 0) });
   }
 
+  // Diagnostics: compact punches and Meckano's range total for a few Meckano users.
+  if (action === "probe_users_compact") {
+    const ids = new Set((Array.isArray(body.user_ids) ? body.user_ids : []).slice(0, 40).map(String));
+    const from = String(body.from ?? today), to = String(body.to ?? today);
+    if (!ids.size || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return jres({ error: "user_ids, from and to are required" }, 400);
+    const startTs = Math.floor(new Date(`${from}T00:00:00`).getTime() / 1000);
+    const endTs = Math.floor(new Date(`${to}T23:59:59`).getTime() / 1000);
+    const te = await meckanoFetch(`/time-entry?start=${startTs}&end=${endTs}`);
+    const entries: any[] = Array.isArray(te.data) ? te.data : ((te.data as any)?.data ?? []);
+    const punches = entries.filter((e) => ids.has(String(e.userId)))
+      .sort((a, b) => Number(a.ts) - Number(b.ts))
+      .map((e) => `${e.userId}|${e.id}|${e.dateStr}|${e.timeStr}|${e.isOut ? "out" : "in"}|${e.flag}`);
+    const fromDate = Math.floor(Date.parse(`${from}T00:00:00Z`) / 1000);
+    const toDate = Math.floor(Date.parse(`${to}T00:00:00Z`) / 1000) + 86399;
+    const tr = await meckanoFetch("/time-reports", { method: "PUT", body: JSON.stringify({ fromDate, toDate, fetchInactive: true }) });
+    const totals = (((tr.data as any)?.data ?? []) as any[]).filter((r) => ids.has(String(r.userId)))
+      .map((r) => `${r.userId}|${r.userName}|days=${r.numDays}|total=${r.total}`);
+    return jres({ ok: te.ok && tr.ok, punches, totals });
+  }
+
   if (action === "sync_departments") return jres(await syncDepartments(isCron, userId));
   if (action === "sync_employees")   return jres(await syncEmployees(isCron, userId));
   if (action === "sync_attendance")  return jres(await syncAttendance(body.from ?? today, body.to ?? today, isCron, userId, body.employee_id));

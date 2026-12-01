@@ -4,6 +4,7 @@
 
 import { createClient } from "npm:@supabase/supabase-js@2.45.0";
 import { aggregateDailyShifts } from "./shift-segments.ts";
+import { departmentLinkAction } from "./department-links.ts";
 import { type DailyTotal, daysBetween, manualReportCandidates, manualReportDays } from "./manual-reports.ts";
 
 const corsHeaders = {
@@ -239,6 +240,7 @@ async function syncEmployees(isCron: boolean, userId: string | null) {
     const deptIds = Array.from(new Set(rows.map((r) => r._meckano_dept_id).filter(Boolean)));
     let linksCreated = 0;
     let linksSkipped = 0;
+    let linksPromoted = 0;
     if (deptIds.length) {
       const { data: clientsByDept } = await admin
         .from("clients")
@@ -254,12 +256,15 @@ async function syncEmployees(isCron: boolean, userId: string | null) {
         // Skip if assignment to this client already exists (active)
         const { data: existAssign } = await admin
           .from("employee_client_assignments")
-          .select("id")
+          .select("id, is_primary")
           .eq("employee_id", empId)
           .eq("client_id", clientId)
           .is("end_date", null)
+          .order("is_primary", { ascending: false })
+          .limit(1)
           .maybeSingle();
-        if (existAssign) { linksSkipped++; continue; }
+        const linkAction = departmentLinkAction(existAssign);
+        if (linkAction === "keep") { linksSkipped++; continue; }
 
         // Demote any other primary assignments for this employee
         await admin
@@ -267,6 +272,15 @@ async function syncEmployees(isCron: boolean, userId: string | null) {
           .update({ is_primary: false })
           .eq("employee_id", empId)
           .is("end_date", null);
+
+        if (linkAction === "promote") {
+          const { error: promoteErr } = await admin
+            .from("employee_client_assignments")
+            .update({ is_primary: true })
+            .eq("id", existAssign!.id);
+          if (!promoteErr) linksPromoted++;
+          continue;
+        }
 
         const { error: linkErr } = await admin.from("employee_client_assignments").insert({
           employee_id: empId,
@@ -283,13 +297,13 @@ async function syncEmployees(isCron: boolean, userId: string | null) {
       records_count: created + updated,
       metadata: {
         fetched: list.length, created, updated,
-        links_created: linksCreated, links_skipped: linksSkipped,
+        links_created: linksCreated, links_skipped: linksSkipped, links_promoted: linksPromoted,
         inactive_count: inactiveCount,
         sample_user_keys: list[0] ? Object.keys(list[0]) : [],
         sample_user: list[0] ?? null,
       },
     });
-    return { ok: true, fetched: list.length, created, updated, links_created: linksCreated, links_skipped: linksSkipped };
+    return { ok: true, fetched: list.length, created, updated, links_created: linksCreated, links_skipped: linksSkipped, links_promoted: linksPromoted };
   } catch (e) {
     await endLog(logId, { status: "error", error_message: (e instanceof Error ? e.message : (e && typeof e === "object" ? JSON.stringify(e) : String(e))) });
     return { ok: false, error: (e instanceof Error ? e.message : (e && typeof e === "object" ? JSON.stringify(e) : String(e))) };
@@ -859,6 +873,13 @@ Deno.serve(async (req) => {
       return jres({ ok: r.ok, status: r.status, total: list.length, sample: rows.slice(0, 200) });
     }
     return jres({ ok: r.ok, status: r.status, sample: typeof r.data === "string" ? r.data.slice(0, 500) : r.data });
+  }
+
+  // Diagnostics: each Meckano user's current department, in compact form.
+  if (action === "probe_user_departments") {
+    const r = await meckanoFetch("/users");
+    const list = Array.isArray(r.data) ? r.data : ((r.data as any)?.data ?? []);
+    return jres({ ok: r.ok, users: list.map((u: any) => `${u.id}|${u.departmentId ?? u.department?.id ?? ""}|${u.activeState}`) });
   }
 
   // Diagnostics: Meckano's own calculated hours per day for one Meckano user.

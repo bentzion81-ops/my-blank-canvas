@@ -5,9 +5,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { MeckanoSyncPanel } from "@/components/settings/MeckanoSyncPanel";
+import { MeckanoDiagnosisPanel } from "@/components/settings/MeckanoDiagnosisPanel";
+import { useAuth } from "@/contexts/AuthContext";
 import { DeletedRecordsPanel } from "@/components/settings/DeletedRecordsPanel";
 
 const SettingsPage = () => {
+  const { roles } = useAuth();
+  const isAdmin = roles.includes("owner") || roles.includes("admin");
   return (
     <div className="flex flex-col">
       <AppHeader title="Settings" subtitle="Platform configuration" />
@@ -44,8 +48,9 @@ const SettingsPage = () => {
             </Card>
           </TabsContent>
 
-          <TabsContent value="attendance">
+          <TabsContent value="attendance" className="space-y-4">
             <MeckanoSyncPanel />
+            {isAdmin && <MeckanoDiagnosisPanel />}
           </TabsContent>
 
           <TabsContent value="restore">

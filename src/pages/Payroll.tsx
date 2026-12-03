@@ -1,4 +1,5 @@
 import { useMemo, useState, Fragment } from "react";
+import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { format, startOfMonth, subMonths, endOfMonth } from "date-fns";
@@ -581,7 +582,15 @@ const Payroll = () => {
                           {isOpen ? <ChevronDown className="h-4 w-4 text-muted-foreground" /> : <ChevronRight className="h-4 w-4 text-muted-foreground" />}
                         </TableCell>
                         <TableCell className="font-medium">
-                          {r.emp.first_name} {r.emp.last_name}
+                          {r.emp.__external ? (
+                            <span>{r.emp.first_name} {r.emp.last_name}</span>
+                          ) : (
+                            <Button asChild variant="link" className="h-auto p-0 text-left font-medium whitespace-normal">
+                              <Link to={`/employees/${r.emp.id}`} onClick={(e) => e.stopPropagation()}>
+                                {r.emp.first_name} {r.emp.last_name}
+                              </Link>
+                            </Button>
+                          )}
                           {!r.isPrimary && <span className="ml-2 text-[10px] text-muted-foreground">(also at {base.primarySiteName})</span>}
                         </TableCell>
                         <TableCell className="text-muted-foreground tabular-nums">{r.emp.passport_number || "—"}</TableCell>
